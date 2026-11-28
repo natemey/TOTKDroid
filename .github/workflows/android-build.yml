@@ -1,0 +1,55 @@
+name: TOTKDroid Android Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android tools
+        run: |
+          sdkmanager --channel=3 \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;30.0.16248370" \
+            "cmake;3.30.4"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build python3 pkg-config nasm
+
+      - name: Build native dependencies
+        run: bash android/deps/build_deps.sh
+
+      - name: Build FFmpeg
+        run: bash android/deps/build_ffmpeg.sh
+
+      - name: Build APK
+        working-directory: android/totkrecompandroid
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -PtotkLsfg=false --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TOTKDroid-Android
+          path: android/totkrecompandroid/app/build/outputs/apk/release/*.apk
