@@ -68,7 +68,7 @@ jobs:
         working-directory: android/totkrecompandroid
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease -PtotkLsfg=false --stacktrace
+          ./gradlew assembleRelease --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
