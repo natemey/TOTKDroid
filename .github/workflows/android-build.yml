@@ -8,6 +8,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_NDK: /usr/local/lib/android/sdk/ndk/30.0.16248370
+      ANDROID_NDK_LINUX: /usr/local/lib/android/sdk/ndk/30.0.16248370
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v5
@@ -22,17 +28,35 @@ jobs:
 
       - name: Install Android tools
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --channel=3 \
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          test -x "$SDKMANAGER"
+          echo "Using $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+
+          "$SDKMANAGER" --channel=3 \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "ndk;30.0.16248370" \
             "cmake;3.30.4"
 
+          test -d "$ANDROID_NDK"
+          test -x "$ANDROID_HOME/cmake/3.30.4/bin/cmake"
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential ninja-build python3 pkg-config nasm
+          sudo apt-get install -y \
+            build-essential \
+            ninja-build \
+            python3 \
+            pkg-config \
+            nasm \
+            curl \
+            git \
+            unzip \
+            patch \
+            xz-utils
 
       - name: Build native dependencies
         run: bash android/deps/build_deps.sh
@@ -51,3 +75,4 @@ jobs:
         with:
           name: TOTKDroid-Android
           path: android/totkrecompandroid/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
