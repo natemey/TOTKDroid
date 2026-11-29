@@ -1,24 +1,218 @@
-name: TOTKDroid Android Build
+name: TOTKDroid Fold8 Build
 
 on:
   workflow_dispatch:
+    inputs:
+      fold8:
+        description: 'Fold8 Full Send (uncheck for original baseline)'
+        type: boolean
+        required: true
+        default: true
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       ANDROID_NDK: /usr/local/lib/android/sdk/ndk/30.0.16248370
       ANDROID_NDK_LINUX: /usr/local/lib/android/sdk/ndk/30.0.16248370
-
     steps:
       - name: Checkout source
         uses: actions/checkout@v5
         with:
           submodules: recursive
+
+      - name: Apply Fold8 Full Send engine patch
+        if: inputs.fold8
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          def patch(path, changes):
+              p = Path(path)
+              source = p.read_text(encoding='utf-8')
+              for old, new in changes:
+                  n = source.count(old)
+                  if n != 1:
+                      raise RuntimeError(f'{path}: expected one match, got {n}: {old[:100]}')
+                  source = source.replace(old, new, 1)
+              p.write_text(source, encoding='utf-8')
+              print(f'Patched {path}')
+
+          # Camera and render targets: enable narrower landscape aspect ratios.
+          patch('runtime/nvn/output_scale.c', [
+              ('bool reshape = reshape_allowed && shape > 1.005;', '''bool reshape = reshape_allowed && shape > 1.005;
+          #ifdef __ANDROID__
+              if (g_game_version == GAME_V_143 && reshape_allowed && dw >= dh &&
+                  shape >= 0.5625 && shape < 0.995) reshape = true;
+          #endif'''),
+              ('static double g_dyn = 1.0;', 'static double g_dyn = 0.85;'),
+              ('    if (g_settings.fps_mode == 3) want = 50.0;', '''    // Keep a 60 fps quality budget even when unlocked can present at 120 Hz.
+              if (g_settings.fps_mode == 2 || g_settings.fps_mode == 5) {
+                  if (g_present_vsyncs > 1) {
+                      g_dyn_dt_sum = g_dyn_gpu_sum = 0;
+                      g_dyn_n = g_dyn_gpu_n = g_dyn_good = 0;
+                      return; // do not tune from deliberately slower cutscenes
+                  }
+                  want = 1000.0 / 60.0;
+              }
+              else if (g_settings.fps_mode == 3) want = 50.0;'''),
+              ('    else if (g_settings.fps_mode == 5) { extern int vk_unlocked_fps(void); want = 1000.0 / vk_unlocked_fps(); }', ''),
+              ('if (gpu_ms >= 0) { g_dyn_gpu_sum += gpu_ms; g_dyn_gpu_n++; }',
+               'if (gpu_ms > 0 && gpu_ms <= 100) { g_dyn_gpu_sum += gpu_ms; g_dyn_gpu_n++; }'),
+              ('    bool slow = avg_dt > want * 1.04 || (avg_gpu >= 0 && avg_gpu > want * 0.87);', '''    // GPU timing is delayed and imperfect; use averaged samples, not single frames.
+              // Avoid needless resolution loss when slow frames appear CPU-bound.
+              bool slow = avg_gpu >= 0
+                  ? (avg_gpu > want * 0.90 || (avg_dt > want * 1.10 && avg_gpu > want * 0.70))
+                  : avg_dt > want * 1.06;
+              double thermal_cap = 1.0;
+          #ifdef __ANDROID__
+              extern double fold8_thermal_cap(void);
+              thermal_cap = fold8_thermal_cap();
+          #endif'''),
+              ('g_dyn = fmax(0.5, g_dyn - (avg_dt > want * 1.3 ? 0.1 : 0.05));',
+               'g_dyn = fmax(0.50, g_dyn - (avg_dt > want * 1.3 ? 0.10 : 0.05));'),
+              ('    g_dyn = round(g_dyn * 20) / 20;', '''    // Thermal limits are quality ceilings, not overrides of Android's protections.
+              g_dyn = fmin(g_dyn, thermal_cap);
+              g_dyn = round(g_dyn * 20) / 20;'''),
+              ('g_dyn_cool_until = now + 1.5;', 'g_dyn_cool_until = now + 2.0;'),
+              ('if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }',
+               'if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); base = hs; share = g_dyn; }'),
+          ])
+
+          patch('runtime/hle/widescreen.c', [
+              ('if (!widescreen_allowed() || g_shape <= 1.001f || !(a > 1.74f && a < 1.81f)) return a;', '''bool valid_shape = g_shape > 1.001f;
+          #ifdef __ANDROID__
+              if (g_game_version == GAME_V_143 && g_shape >= 0.5625f && g_shape < 0.995f)
+                  valid_shape = true;
+          #endif
+              if (!widescreen_allowed() || !valid_shape || !(a > 1.74f && a < 1.81f)) return a;'''),
+          ])
+
+          # For TOTK's orthographic UI, scale the vertical projection for tall
+          # landscape targets; full-screen backgrounds remain full-screen.
+          patch('runtime/nvn/vulkan/exec.c', [
+              ('if ((widescreen_allowed() && g > 1.001f) || dy != 0) {', '''#ifdef __ANDROID__
+                      if (widescreen_allowed() && g >= 0.5625f && g < 0.995f &&
+                          !renderer_texture_presented(t0)) {
+                          VkSpan c = vk_transient_copy(f, size, 256);
+                          float *m = (float *)c.ptr;
+                          bool full = size >= 0x230 && f[132] >= 1919.5f &&
+                              f[133] >= 1079.5f && fabsf(f[134] + f[132] * 0.5f) < 0.5f &&
+                              fabsf(f[19]) < 1.0f;
+                          if (!full) for (int i = 4; i < 8; i++) m[i] *= g;
+                          m[23] += dy;
+                          return ubo_span(c, size);
+                      }
+          #endif
+                      if ((widescreen_allowed() && g > 1.001f) || dy != 0) {'''),
+          ])
+
+          # Connect existing GPU timing to the dynamic-resolution controller.
+          patch('runtime/nvn/vulkan/device.c', [
+              ('output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, -1, &os);', '''double fold8_gpu_ms = -1;
+          #ifdef __ANDROID__
+                  extern double vk_frame_gpu_ms(void);
+                  fold8_gpu_ms = vk_frame_gpu_ms();
+          #endif
+                  output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, fold8_gpu_ms, &os);'''),
+          ])
+
+          # Reuse the cached Android thermal data without polling /sys each frame.
+          patch('runtime/platform/android.c', [
+              ('void plat_device_stats(PlatDeviceStats *out) {', '''double fold8_thermal_cap(void) {
+              pthread_mutex_lock(&g_ds_lock);
+              int thermal = g_ds.thermal;
+              float headroom = g_ds.headroom;
+              pthread_mutex_unlock(&g_ds_lock);
+              if (thermal >= 4) return 0.55;
+              if (thermal >= 3 || headroom >= 1.0f) return 0.70;
+              if (thermal >= 2 || headroom >= 0.90f) return 0.85;
+              return 1.0;
+          }
+
+          void plat_device_stats(PlatDeviceStats *out) {'''),
+          ])
+
+          # One-time profile migration: keep saves, controls and other preferences.
+          # New installs and Restore Defaults also get this profile.
+          patch('runtime/settings.c', [
+              ('void settings_load(void) {', '''static void fold8_apply_profile(void) {
+              g_settings.aspect = ASPECT_UNLOCKED;
+              g_settings.aspect_asked = true;
+              g_settings.fps_mode = 5;           // refresh-rate-limited, real-time game clock
+              g_settings.res_mode = RES_DYNAMIC;
+              g_settings.out_lines = 1080;
+              g_settings.upscaler = UPSCALE_SGSR1;
+              g_settings.antialias = AA_OFF;     // avoid an extra AA pass
+              g_settings.game_fxaa = true;      // keep the game's own AA
+              g_settings.lsfg = false;
+              g_settings.native_code = true;
+              g_settings.sync_lag = true;       // original performance default
+              g_settings.fps60_hysteresis = false;
+              g_settings.shader_int32 = false;   // driver capability detection
+              g_settings.pipe_prewarm = false;   // upstream measured little benefit
+              g_settings.shader_wait = false;
+              g_settings.low_ram = 0;
+              g_settings.gpu_heap = -1;
+              g_settings.inplace_reads = -1;
+              g_settings.turnip_lrz = -1;
+              g_settings.shadows = true;
+              g_settings.shadow_res = 0;
+              g_settings.shadow_cascades = 0;
+              g_settings.point_shadows = 0;
+              g_settings.far_clip = 0;
+              g_settings.show_fps = true;
+              g_settings.overlay_style = 1;
+              g_settings.overlay_items = OVERLAY_FPS | OVERLAY_GPU | OVERLAY_THROTTLE;
+          }
+
+          void settings_load(void) {'''),
+              ('    if (!g_have_defaults) g_defaults = g_settings, g_have_defaults = true;', '''    if (!g_have_defaults) {
+                  fold8_apply_profile();
+                  g_defaults = g_settings;
+                  g_have_defaults = true;
+              }'''),
+              ('    if (!f) return;\n#ifdef __ANDROID__\n    char line[640];',
+               '    if (!f) { settings_save(); return; }\n#ifdef __ANDROID__\n    char line[640];'),
+              ('    bool tip_key = false, aspect_key = false, output_key = false;',
+               '    bool tip_key = false, aspect_key = false, output_key = false, fold8_profile = false;'),
+              ('        if (!strcmp(key, "aspect"))',
+               '        if (!strcmp(key, "fold8_profile")) fold8_profile = atoi(val) == 1;\n        else if (!strcmp(key, "aspect"))'),
+              ('    LOG("[settings] loaded %s\\n", SETTINGS_FILE);', '''    if (!fold8_profile) {
+                  fold8_apply_profile();
+                  settings_save();
+              }
+              LOG("[settings] loaded %s\\n", SETTINGS_FILE);'''),
+              ('    fprintf(f, "aspect = %s\\n",',
+               '    fprintf(f, "fold8_profile = 1\\n");\n    fprintf(f, "aspect = %s\\n",'),
+          ])
+
+          # Optimize the native runtime, not the proprietary guest code. The
+          # Oryon tune is optional if the installed Clang recognizes it.
+          patch('android/totkrecompandroid/app/src/main/cpp/CMakeLists.txt', [
+              ('target_compile_options(main PRIVATE -O2 -g -fno-strict-aliasing',
+               'target_compile_options(main PRIVATE -O3 -g -fno-strict-aliasing'),
+              ('target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc)', '''target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc)
+          include(CheckCCompilerFlag)
+          include(CheckCXXCompilerFlag)
+          check_c_compiler_flag("-mtune=oryon-1" FOLD8_C_ORYON)
+          check_cxx_compiler_flag("-mtune=oryon-1" FOLD8_CXX_ORYON)
+          if(FOLD8_C_ORYON AND FOLD8_CXX_ORYON)
+              target_compile_options(main PRIVATE
+                  $<$<COMPILE_LANGUAGE:C,CXX>:-mtune=oryon-1>)
+              message(STATUS "Fold8: Oryon compiler tuning enabled")
+          else()
+              message(STATUS "Fold8: Oryon tune unavailable; using generic ARM64")
+          endif()'''),
+          ])
+          print('Fold8 Full Send engine patch applied.')
+          PY
+          git diff --check
+          git diff --stat
 
       - name: Setup Java
         uses: actions/setup-java@v5
@@ -31,15 +225,12 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
           test -x "$SDKMANAGER"
           echo "Using $SDKMANAGER"
-
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-
           "$SDKMANAGER" --channel=3 \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "ndk;30.0.16248370" \
             "cmake;3.30.4"
-
           test -d "$ANDROID_NDK"
           test -x "$ANDROID_HOME/cmake/3.30.4/bin/cmake"
 
@@ -47,16 +238,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential \
-            ninja-build \
-            python3 \
-            pkg-config \
-            nasm \
-            curl \
-            git \
-            unzip \
-            patch \
-            xz-utils
+            build-essential ninja-build python3 pkg-config nasm \
+            curl git unzip patch xz-utils
 
       - name: Build native dependencies
         run: bash android/deps/build_deps.sh
@@ -70,7 +253,16 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace
 
-      - name: Upload APK
+      - name: Upload Fold8 APK
+        if: inputs.fold8
+        uses: actions/upload-artifact@v4
+        with:
+          name: TOTKDroid-Fold8-FullSend-V1
+          path: android/totkrecompandroid/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload baseline APK
+        if: ${{ !inputs.fold8 }}
         uses: actions/upload-artifact@v4
         with:
           name: TOTKDroid-Android
